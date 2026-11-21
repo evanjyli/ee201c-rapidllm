@@ -138,7 +138,9 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
         mla_decode = str(getattr(self, "attention_type", "mha")).lower() == "mla" and run_type == "inference"
 
 
-        output_seq_len = 1  # tokens per decode call; query_tokens (H2) is threaded but unused
+        #output_seq_len = 1  # tokens per decode call; query_tokens (H2) is threaded but unused
+
+        output_seq_len = query_tokens
 
         transformer_timings: Dict[str, OperationTiming] = {}
 
@@ -660,7 +662,7 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
             moe_node_breakdown=moe_node_breakdown,
             moe_transformer_timings=moe_transformer_timings,
             batch_size=batch_size,
-            seq_len=1,
+            seq_len=query_tokens,
             hidden_dim=self.hidden_dim,
             intermediate_size=self.intermediate_size,
             vocab_size=self.vocab_size,
@@ -740,6 +742,11 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
         total_time = 0.0
         total_energy = 0.0
         prefill_peak_gb = 0.0
+        mtp = llm_util.mtp_settings(getattr(self._raw_model_config, "project_param", None))
+        mtp_D = mtp[0] if mtp else 0
+        decode_q = mtp_D + 1
+        mtp_kv_prefill_bytes = 0.0
+        decode_kv_bytes_per_layer = 0.0
         mem_estimator = MemoryEstimator(self)
 
         if prefill_len <= 0:
@@ -876,6 +883,8 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
                 seq_len=prefill_len,
                 kv_cache_tokens=0 if getattr(self, "disable_kv_cache", False) else prefill_len,
             )
+            
+            mtp_kv_prefill_bytes = mtp_D * float(prefill_memory_data.get("kv_cache_bytes_per_layer", 0.0))
             prefill_root = dispatcher.build_flattened_root_for_memory()
             _, prefill_peak_gb = mem_estimator.simulate_peak(
                 prefill_root,
@@ -889,14 +898,14 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
             decode_gemm_shapes = llm_util.process_decode_gemm_shapes(
                 self,
                 batch_size=batch_size,
-                current_seq_len=self.seq_len,
+                current_seq_len=self.seq_len + mtp_D,
                 d_model=hidden_dim,
                 num_heads=num_heads,
                 kv_heads=kv_heads,
                 intermediate_size=self.moe_intermediate_size if self.use_moe else intermediate_size,
                 vocab_size=vocab_size,
                 model_type=self.model_type,
-                query_tokens=1,  # H2: tokens per decode call for the decode memory peak
+                query_tokens=decode_q,
             )
             (
                 decode_pipeline_graph,
@@ -912,9 +921,9 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
                 decode_interconnect_params,
             ), _ = self.prepare_decode_graphs(
                 batch_size=batch_size,
-                total_seq_len=self.seq_len,
+                total_seq_len=self.seq_len + mtp_D,
                 gemm_shapes=decode_gemm_shapes,
-                query_tokens=1,
+                query_tokens=decode_q,
             )
             decode_dispatcher = LLMExecutionDispatcher(
                 time_calc=self,
@@ -932,10 +941,11 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
             decode_memory_data = mem_estimator.build_memory_data(
                 mode="inference",
                 batch_size=batch_size,
-                seq_len=1,
+                seq_len=decode_q,
                 gemm_shapes=decode_gemm_shapes,
-                kv_cache_tokens=self.seq_len,
+                kv_cache_tokens=self.seq_len + mtp_D,
             )
+            decode_kv_bytes_per_layer = float(decode_memory_data.get("kv_cache_bytes_per_layer", 0.0))
             original_pipeline_graph = self.pipeline_graph
             try:
                 self.pipeline_graph = decode_pipeline_graph
@@ -947,6 +957,24 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
                 )
             finally:
                 self.pipeline_graph = original_pipeline_graph
+        
+        if mtp_D > 0:
+            GiB = float(1024 ** 3)
+            tp_deg = max(1, int(self.tp))
+            per_layer_params = self._param_stats_per_rank(hidden_dim, intermediate_size, vocab_size)[2]
+            # D distinct modules: one transformer layer + a 2H->H projection each.
+            # Embedding and output head are shared, so they add nothing.
+            mtp_weight_bytes = mtp_D * (
+                per_layer_params + 2.0 * hidden_dim * hidden_dim / tp_deg
+            ) * self.precision.parameters
+            if prefill_len > 0:
+                prefill_peak_gb += (mtp_weight_bytes + mtp_kv_prefill_bytes) / GiB
+            if decode_len > 0:
+                decode_peak_gb += (mtp_weight_bytes + mtp_D * decode_kv_bytes_per_layer) / GiB
+            self.mtp_memory_gib = {
+                "weights": mtp_weight_bytes / GiB,
+                "kv_decode": mtp_D * decode_kv_bytes_per_layer / GiB,
+            }
 
         max_peak_gb = max(prefill_peak_gb, decode_peak_gb)
         self.memory_peak_gb = max_peak_gb
@@ -1041,7 +1069,10 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
 
         # Build decode phase using sample-based approach with real RAPID-LLM integration
         # decode_time, decode_energy, decode_samples = inference_engine._build_decode_graph()
-        return inference_engine._build_decode_graph()
+        #return inference_engine._build_decode_graph()
+        result = inference_engine._build_decode_graph()
+        self.mtp_stats = getattr(inference_engine.decode_graph, "mtp_stats", None)
+        return result
 
     def calc_total_inference_time(self) -> dict:
         """
@@ -1057,8 +1088,12 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
         total_time = prefill_time + decode_time
 
         time_to_first_token = prefill_time
+        # if decode_samples:
+        #     time_to_first_token += decode_samples[0].execution_time
+
         if decode_samples:
-            time_to_first_token += decode_samples[0].execution_time
+            first = decode_samples[0]
+            time_to_first_token += first.round_time if getattr(first, "round_time", 0.0) else first.execution_time
 
         head_dim = getattr(self, "head_dim", None)
         if head_dim is None:
@@ -1079,7 +1114,9 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
             token_bytes = 0.0
         prefill_len = self.seq_len - self.model.decode_len
         decode_len = self.model.decode_len
-        num_layers = self.num_layers
+        #num_layers = self.num_layers
+        _mtp = llm_util.mtp_settings(getattr(self._raw_model_config, "project_param", None))
+        num_layers = self.num_layers + (_mtp[0] if _mtp else 0)
 
         prefill_store_bytes = token_bytes * prefill_len * num_layers
         decode_store_bytes = token_bytes * decode_len * num_layers
@@ -1125,6 +1162,19 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
             f"[total] energy: {convert_prefix(total_energy)}J, energy/tok: {convert_prefix(total_energy_tok)}J",
         )
 
+        mtp_report = None
+        if getattr(self, "mtp_stats", None):
+            mtp_report = dict(self.mtp_stats)
+            mtp_report["peak_memory_gib"] = float(getattr(self, "memory_peak_gb", 0.0))
+            mtp_report["mtp_extra_memory_gib"] = dict(getattr(self, "mtp_memory_gib", {}))
+            print(
+                f"[MTP] D={mtp_report['D']} p={mtp_report['p']}: "
+                f"E[tokens/round]={mtp_report['expected_tokens']:.3f}, "
+                f"time/token={mtp_report['time_per_token']*1e3:.3f} ms "
+                f"(baseline {mtp_report['baseline_time_per_token']*1e3:.3f} ms), "
+                f"speedup={mtp_report['speedup']:.3f}x, "
+                f"peak mem={mtp_report['peak_memory_gib']:.2f} GiB"
+            )
 
         return {
             "prefill_time": prefill_time,
@@ -1135,6 +1185,7 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
             "kv_cache_decode_store_bytes": decode_store_bytes,
             "kv_cache_decode_fetch_bytes": decode_fetch_bytes,
             "decode_tokens_per_s": decode_rates,
+            "mtp": mtp_report,
         }
 
     @staticmethod

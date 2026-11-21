@@ -29,3 +29,12 @@ model_param:
     n_shared_experts: 0               # always-on shared experts
     moe_layer_freq: 1                 # every Nth layer is an MoE layer
     first_k_dense_replace: 36         # the first k layers are dense
+
+inference_param:
+  sample_every: -1
+
+project_param:
+  mtp:
+    enabled: true     # false = normal decode
+    depth: 2          # D
+    accept_prob: 0.75 # p

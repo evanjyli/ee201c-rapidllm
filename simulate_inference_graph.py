@@ -28,7 +28,7 @@ from dataclasses import dataclass
 
 from simulate_train_graph import Graph
 import llm_util
-from train_timing import LLMExecutionDispatcher
+from train_timing import LLMExecutionDispatcher, GemmType
 
 @dataclass
 class InferenceConfig:
@@ -64,6 +64,7 @@ class DecodeSample:
     execution_energy: float
     graph_root: Any
     kv_cache_tokens: int
+    round_time: float = 0.0
 
 
 class DecodeGraph(Graph):
@@ -113,60 +114,108 @@ class DecodeGraph(Graph):
         self.v_head_dim = getattr(attention_cfg, "v_head_dim", None)
         self.run_type = str(getattr(model_cfg, "run_type", "inference")).lower()
 
-    def build_decode_graph(self) -> Tuple[float, List[DecodeSample]]:
-        """
-        Build decode phase using sample-based approach for efficiency.
+    def build_decode_graph(self) -> Tuple[float, float, List[DecodeSample]]:
+        mtp = llm_util.mtp_settings(getattr(self.model_config, "project_param", None))
+        if mtp is not None:
+            return self._build_mtp_decode_graph(*mtp)
+        return self._build_baseline_decode()
 
-        Instead of simulating every decode step, we sample at regular intervals
-        and integrate between sample points using linear interpolation.
+    def _decode_shapes(self, ctx_len: int, query_tokens: int):
+        return llm_util.process_decode_gemm_shapes(
+            self,
+            batch_size=self.config.batch_size,
+            current_seq_len=ctx_len,
+            d_model=self.config.hidden_dim,
+            num_heads=self.config.num_heads,
+            kv_heads=self.config.kv_heads,
+            intermediate_size=self.moe_intermediate_size if self.use_moe else self.config.intermediate_size,
+            vocab_size=self.config.vocab_size,
+            model_type=self.model_config.model_config.model_type,
+            query_tokens=query_tokens,
+        )
 
-        Returns:
-            Tuple of (total_decode_time, list_of_decode_samples)
-        """
-        # Determine decode steps we actually simulate
-        sample_points = self._generate_sample_points()
-
-        # Execute graphs at sample points
+    def _build_baseline_decode(self) -> Tuple[float, float, List[DecodeSample]]:
         decode_samples = []
-        query_tokens = 1  # Course helper H2: new tokens per decode call (Projects 3 and 4)
-        for step_id in sample_points:
-            generated_tokens = step_id + 1
-            total_seq_len = self.config.seq_len + generated_tokens
-
-            gemm_shapes = llm_util.process_decode_gemm_shapes(
-                self,
-                batch_size=self.config.batch_size,
-                current_seq_len=total_seq_len,
-                d_model=self.config.hidden_dim,
-                num_heads=self.config.num_heads,
-                kv_heads=self.config.kv_heads,
-                intermediate_size=self.moe_intermediate_size if self.use_moe else self.config.intermediate_size,
-                vocab_size=self.config.vocab_size,
-                model_type=self.model_config.model_config.model_type,
-                query_tokens=query_tokens,
-            )
-
+        for step_id in self._generate_sample_points():
+            total_seq_len = self.config.seq_len + step_id + 1
             sample_time, sample_energy = self._execute_decode_step(
                 step_id=step_id,
                 total_seq_len=total_seq_len,
-                gemm_shapes=gemm_shapes,
-                query_tokens=query_tokens,
+                gemm_shapes=self._decode_shapes(total_seq_len, 1),
+                query_tokens=1,
             )
+            decode_samples.append(DecodeSample(
+                step_id=step_id, current_seq_len=total_seq_len,
+                execution_time=sample_time, execution_energy=sample_energy,
+                graph_root=None, kv_cache_tokens=total_seq_len,
+            ))
+        total_time, total_energy = self._integrate_decode_samples(decode_samples)
+        return total_time, total_energy, decode_samples
 
-            decode_samples.append(
-                DecodeSample(
-                    step_id=step_id,
-                    current_seq_len=total_seq_len,
-                    execution_time=sample_time,
-                    execution_energy=sample_energy,
-                    graph_root=None,
-                    kv_cache_tokens=total_seq_len,
-                )
+    def _mtp_draft_step(self, tc, ctx_len: int, proj_time: float):
+        """One MTP draft: 2H->H projection + one dense layer + shared output head."""
+        timings, nb = tc._build_decode_transformer_results(
+            batch_size=self.config.batch_size,
+            total_seq_len=ctx_len,
+            use_moe_layer=False,
+            gemm_shapes=None,
+            query_tokens=1,
+        )
+        t = proj_time + nb["transformer_time_f"] + nb["linear_softmax_f"]
+        e = tc.calc_energy(timings, 0.0)
+        return t, e
+
+    def _build_mtp_decode_graph(self, D: int, p: float):
+        E = llm_util.mtp_expected_tokens(p, D)
+        base_time, _base_energy, _ = self._build_baseline_decode()
+
+        tc = self.time_calc_cls(
+            hw_config=self.hw_config, model_config=self.model_config,
+            mode="LLM", output_dir="./output/LLM/",
+        )
+        B = self.config.batch_size
+        H = self.config.hidden_dim
+        proj = tc.parallelism_gemm_forward((B, 2 * H, H), "mtp_proj_f",
+                                           gemm_type=GemmType.QKV, decode=True)
+        proj_time = proj[0] + proj[1]
+
+        q = D + 1
+        samples: List[DecodeSample] = []
+        for s in self._generate_sample_points():
+            base_len = self.config.seq_len + s          # tokens already accepted
+            draft_t = draft_e = 0.0
+            for i in range(1, D + 1):                    # D sequential drafts
+                t, e = self._mtp_draft_step(tc, base_len + i, proj_time)
+                draft_t += t
+                draft_e += e
+            verify_len = base_len + q                    # keys incl. the D+1 new tokens
+            v_t, v_e = self._execute_decode_step(
+                step_id=s, total_seq_len=verify_len,
+                gemm_shapes=self._decode_shapes(verify_len, q), query_tokens=q,
             )
+            round_t = draft_t + v_t
+            samples.append(DecodeSample(
+                step_id=s, current_seq_len=verify_len,
+                execution_time=round_t / E,              # amortized per output token
+                execution_energy=(draft_e + v_e) / E,
+                graph_root=None, kv_cache_tokens=verify_len, round_time=round_t,
+            ))
 
-        total_decode_time, total_decode_energy = self._integrate_decode_samples(decode_samples)
-
-        return total_decode_time, total_decode_energy, decode_samples
+        total_time, total_energy = self._integrate_decode_samples(samples)
+        n = max(1, self.config.decode_len)
+        self.mtp_stats = {
+            "D": D, "p": p, "expected_tokens": E,
+            "rounds": n / E,
+            "first_round_time": samples[0].round_time,
+            "decode_time": total_time,
+            "baseline_decode_time": base_time,
+            "time_per_token": total_time / n,
+            "baseline_time_per_token": base_time / n,
+            "speedup": base_time / total_time if total_time > 0 else 0.0,
+        }
+        print(f"[decode MTP] D={D} p={p} E={E:.3f} time/token={total_time/n:.6f}s "
+              f"baseline={base_time/n:.6f}s speedup={self.mtp_stats['speedup']:.3f}x")
+        return total_time, total_energy, samples
 
     def _generate_sample_points(self) -> List[int]:
         """Generate decode step sample points based on sampling configuration."""

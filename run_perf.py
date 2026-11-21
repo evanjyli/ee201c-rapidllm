@@ -267,6 +267,16 @@ def _run_llm_inference(exp_hw_config, exp_model_config, exp_dir, mode):
         ),
         category="results",
     )
+    mtp = inference_timing.get("mtp")
+    if mtp:
+        log_message(
+            "MTP D={D}, p={p}: E[tokens/round]={E:.3f}, time/token={t:.3f} ms "
+            "(baseline {b:.3f} ms), speedup={s:.3f}x, peak memory={m:.2f} GiB".format(
+                D=mtp["D"], p=mtp["p"], E=mtp["expected_tokens"],
+                t=mtp["time_per_token"] * 1e3, b=mtp["baseline_time_per_token"] * 1e3,
+                s=mtp["speedup"], m=mtp["peak_memory_gib"]),
+            category="results",
+        )
     replica_count = max(1, getattr(tc_inf, "replica_count", 1))
     batch_size = getattr(tc_inf, "batch_size", 1)
     if replica_count > 1:
@@ -328,6 +338,11 @@ def _run_llm_inference(exp_hw_config, exp_model_config, exp_dir, mode):
         handle.write("\n")
         handle.write("For more info, turn on debug flags. See examples/llm_astra_inference_debug_graphviz.sh\n")
         handle.write("\n".join(topology_lines))
+        if mtp:
+            handle.write(f"MTP D={mtp['D']} p={mtp['p']} E[tokens/round]={mtp['expected_tokens']:.4f}\n")
+            handle.write(f"MTP time per output token: {mtp['time_per_token']*1e3:.4f} ms (baseline {mtp['baseline_time_per_token']*1e3:.4f} ms)\n")
+            handle.write(f"MTP speedup over normal decode: {mtp['speedup']:.4f}x\n")
+            handle.write(f"MTP peak memory (per gpu): {mtp['peak_memory_gib']:.3f} GiB (extra: {mtp['mtp_extra_memory_gib']})\n")
         handle.write("\n")
 
     extend_log(topology_lines, category="network")
