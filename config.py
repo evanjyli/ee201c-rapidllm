@@ -2468,6 +2468,15 @@ def validate_model_config(hw_config: HWConfig, model_config: ModelConfig) -> Non
     if model.use_moe and model.top_k > model.num_experts:
         raise ValueError("model_param.moe.top_k cannot exceed model_param.moe.num_experts")
 
+    # read and normalize MTP depth and acceptance probability
+    project_param = getattr(model_config, "project_param", {}) or {}
+    mtp_depth = project_param.get("mtp_depth", project_param.get("D", 0))
+    mtp_acceptance_prob = project_param.get("mtp_acceptance_prob", project_param.get("p", 0.8))
+    if mtp_depth is not None:
+        mtp_depth = int(mtp_depth)
+    if mtp_acceptance_prob is not None:
+        mtp_acceptance_prob = float(mtp_acceptance_prob)
+
     run_type = str(getattr(model, "run_type", "training")).lower()
     attention_type = str(getattr(getattr(model, "attention", None), "attention_type", "mha")).lower()
     use_flashattention = bool(getattr(model, "use_flashattention", False))

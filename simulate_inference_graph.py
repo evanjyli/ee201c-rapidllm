@@ -28,6 +28,17 @@ from dataclasses import dataclass
 
 from simulate_train_graph import Graph
 import llm_util
+
+# calculate the average accepted tokens for one speculative round
+def mtp_expected_tokens(mtp_depth: int, acceptance_prob: float) -> float:
+    depth = max(0, int(mtp_depth))
+    p = min(1.0, max(0.0, float(acceptance_prob)))
+    if p >= 1.0:
+        return float(depth + 1)
+    if p == 1.0:
+        return float(depth + 1)
+    return float(sum(p ** i for i in range(depth + 1)))
+
 from train_timing import LLMExecutionDispatcher
 
 @dataclass
@@ -113,6 +124,49 @@ class DecodeGraph(Graph):
         self.v_head_dim = getattr(attention_cfg, "v_head_dim", None)
         self.run_type = str(getattr(model_cfg, "run_type", "inference")).lower()
 
+    # read MTP parameters and expose the draft-module energy model
+    def _mtp_params(self) -> Dict[str, float]:
+        params = getattr(self.model_config, "project_param", {}) or {}
+        if not params and getattr(self.model_config, "model_config", None) is not None:
+            params = getattr(self.model_config.model_config, "project_param", {}) or {}
+        return dict(params)
+
+    def _calculate_mtp_draft_module_energy(
+        self,
+        temp_time_calc: Any,
+        draft_transformer_timings: Dict[str, Any],
+        projection_flops: float,
+        projection_hbm_bytes: float,
+    ) -> float:
+        # E_module = FLOPs*E/FLOP + HBM_bytes*E/byte + comm_bytes*E/byte.
+        total_flops = 0.0
+        total_hbm_bytes = 0.0
+        total_comm_bytes = 0.0
+
+        for operation in draft_transformer_timings.values():
+            forward = getattr(operation, "forward", None)
+            if forward is None:
+                continue
+            total_flops += float(getattr(forward, "flops", 0.0) or 0.0)
+            memory_accesses = getattr(forward, "memory_accesses", {}) or {}
+            total_hbm_bytes += float(memory_accesses.get("L3", 0.0) or 0.0)
+            total_comm_bytes += float(getattr(forward, "comm_bytes", 0.0) or 0.0)
+
+        total_flops += projection_flops
+        total_hbm_bytes += projection_hbm_bytes
+
+        energy_per_flop = float(temp_time_calc.core.nominal_energy_per_flop)
+        energy_hbm_byte = float(temp_time_calc.DRAM.dynamic_energy_per_bit) * 8.0
+        energy_comm_byte = 0.0
+        if getattr(temp_time_calc.network, "energies_per_bit", None):
+            energy_comm_byte = float(temp_time_calc.network.energies_per_bit[0]) * 8.0
+
+        return (
+            total_flops * energy_per_flop
+            + total_hbm_bytes * energy_hbm_byte
+            + total_comm_bytes * energy_comm_byte
+        )
+
     def build_decode_graph(self) -> Tuple[float, List[DecodeSample]]:
         """
         Build decode phase using sample-based approach for efficiency.
@@ -123,6 +177,12 @@ class DecodeGraph(Graph):
         Returns:
             Tuple of (total_decode_time, list_of_decode_samples)
         """
+        # route decode graph construction to MTP when MTP depth is enabled
+        mtp_params = self._mtp_params()
+        mtp_depth = int(mtp_params.get("mtp_depth", mtp_params.get("D", 0)) or 0)
+        if mtp_depth > 0:
+            return self._build_speculative_decode_graph(mtp_depth, float(mtp_params.get("mtp_acceptance_prob", mtp_params.get("acceptance_prob", mtp_params.get("p", 0.8))) or 0.8))
+
         # Determine decode steps we actually simulate
         sample_points = self._generate_sample_points()
 
@@ -167,6 +227,115 @@ class DecodeGraph(Graph):
         total_decode_time, total_decode_energy = self._integrate_decode_samples(decode_samples)
 
         return total_decode_time, total_decode_energy, decode_samples
+
+    # model D draft passes plus one D+1-position verification pass
+    def _build_speculative_decode_graph(self, mtp_depth: int, acceptance_prob: float):
+        draft_steps = max(1, int(mtp_depth))
+        verifier_query_tokens = draft_steps + 1
+        first_seq_len = self.config.seq_len + 1
+
+        draft_time = 0.0
+        draft_energy = 0.0
+
+        # one MTP module is one transformer layer plus a 2H -> H projection
+        temp_time_calc = self.time_calc_cls(
+            hw_config=self.hw_config,
+            model_config=self.model_config,
+            mode="LLM",
+            output_dir="./output/LLM/",
+        )
+        draft_shapes = llm_util.process_decode_gemm_shapes(
+            temp_time_calc,
+            batch_size=self.config.batch_size,
+            current_seq_len=first_seq_len,
+            d_model=self.config.hidden_dim,
+            num_heads=self.config.num_heads,
+            kv_heads=self.config.kv_heads,
+            intermediate_size=self.moe_intermediate_size if self.use_moe else self.config.intermediate_size,
+            vocab_size=self.config.vocab_size,
+            model_type=self.model_config.model_config.model_type,
+            query_tokens=1,
+        )
+        draft_transformer_timings, draft_node_breakdown = temp_time_calc._build_decode_transformer_results(
+            batch_size=self.config.batch_size,
+            total_seq_len=first_seq_len,
+            use_moe_layer=False,
+            gemm_shapes=draft_shapes,
+            query_tokens=1,
+        )
+        projection_result = temp_time_calc.get_gemm_time(
+            self.config.batch_size,
+            2 * self.config.hidden_dim,
+            self.config.hidden_dim,
+            "mtp_projection",
+        )
+        projection_time = float(projection_result[0])
+        projection_hbm_bytes = (float(projection_result[3][3]) if projection_result[3] else 0.0)
+        mtp_module_time = (
+            float(draft_node_breakdown["transformer_time_f"])
+            + projection_time
+            + float(draft_node_breakdown["linear_softmax_f"])
+        )
+        # T_draft = D*T_module; T_round = T_draft + T_verifier
+        draft_time = float(draft_steps) * mtp_module_time
+
+        # projection FLOPs = 2 * batch * (2H) * H
+        projection_flops = float(2 * self.config.batch_size * (2 * self.config.hidden_dim) * self.config.hidden_dim)
+        
+        mtp_module_energy = self._calculate_mtp_draft_module_energy(
+            temp_time_calc=temp_time_calc,
+            draft_transformer_timings=draft_transformer_timings,
+            projection_flops=projection_flops,
+            projection_hbm_bytes=projection_hbm_bytes,
+        )
+        draft_energy = float(draft_steps) * mtp_module_energy
+
+        verifier_shapes = llm_util.process_decode_gemm_shapes(
+            self,
+            batch_size=self.config.batch_size,
+            current_seq_len=first_seq_len,
+            d_model=self.config.hidden_dim,
+            num_heads=self.config.num_heads,
+            kv_heads=self.config.kv_heads,
+            intermediate_size=self.moe_intermediate_size if self.use_moe else self.config.intermediate_size,
+            vocab_size=self.config.vocab_size,
+            model_type=self.model_config.model_config.model_type,
+            query_tokens=verifier_query_tokens,
+        )
+        verifier_time, verifier_energy = self._execute_decode_step(
+            step_id=0,
+            total_seq_len=first_seq_len,
+            gemm_shapes=verifier_shapes,
+            query_tokens=verifier_query_tokens,
+        )
+
+        expected_tokens = max(mtp_expected_tokens(draft_steps, acceptance_prob), 1.0)
+
+        round_time = draft_time + verifier_time
+        per_output_time = round_time / expected_tokens
+        per_output_energy = (draft_energy + verifier_energy) / expected_tokens
+        total_decode_time = (float(self.config.decode_len) / expected_tokens) * round_time
+        total_decode_energy = (float(self.config.decode_len) / expected_tokens) * (draft_energy + verifier_energy)
+
+        samples = [
+            DecodeSample(
+                step_id=0,
+                current_seq_len=first_seq_len,
+                execution_time=per_output_time,
+                execution_energy=per_output_energy,
+                graph_root=None,
+                kv_cache_tokens=first_seq_len,
+            ),
+            DecodeSample(
+                step_id=self.config.decode_len - 1,
+                current_seq_len=self.config.seq_len + self.config.decode_len,
+                execution_time=per_output_time,
+                execution_energy=per_output_energy,
+                graph_root=None,
+                kv_cache_tokens=self.config.seq_len + self.config.decode_len,
+            ),
+        ]
+        return total_decode_time, total_decode_energy, samples
 
     def _generate_sample_points(self) -> List[int]:
         """Generate decode step sample points based on sampling configuration."""

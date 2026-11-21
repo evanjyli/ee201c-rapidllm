@@ -137,8 +137,8 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
         ).lower()
         mla_decode = str(getattr(self, "attention_type", "mha")).lower() == "mla" and run_type == "inference"
 
-
-        output_seq_len = 1  # tokens per decode call; query_tokens (H2) is threaded but unused
+        # use D+1 query positions for the MTP verification pass
+        output_seq_len = max(1, int(query_tokens))
 
         transformer_timings: Dict[str, OperationTiming] = {}
 
@@ -886,6 +886,9 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
 
         decode_peak_gb = prefill_peak_gb
         if decode_len > 0:
+            project_param = dict(getattr(self, "project_param", {}) or {})
+            mtp_depth = int(project_param.get("mtp_depth", project_param.get("D", 0)) or 0)
+            decode_query_tokens = mtp_depth + 1 if mtp_depth > 0 else 1
             decode_gemm_shapes = llm_util.process_decode_gemm_shapes(
                 self,
                 batch_size=batch_size,
@@ -896,7 +899,7 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
                 intermediate_size=self.moe_intermediate_size if self.use_moe else intermediate_size,
                 vocab_size=vocab_size,
                 model_type=self.model_type,
-                query_tokens=1,  # H2: tokens per decode call for the decode memory peak
+                query_tokens=decode_query_tokens,
             )
             (
                 decode_pipeline_graph,
@@ -914,7 +917,7 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
                 batch_size=batch_size,
                 total_seq_len=self.seq_len,
                 gemm_shapes=decode_gemm_shapes,
-                query_tokens=1,
+                query_tokens=decode_query_tokens,
             )
             decode_dispatcher = LLMExecutionDispatcher(
                 time_calc=self,

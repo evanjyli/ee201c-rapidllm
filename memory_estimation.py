@@ -175,6 +175,10 @@ class MemoryEstimator:
 
         extra_static_bytes_per_device: Dict[int, float] = {}
 
+        # read MTP depth so extra weights and KV-cache memory can be added
+        project_param = dict(getattr(tc, "project_param", {}) or {})
+        mtp_depth = int(project_param.get("mtp_depth", project_param.get("D", 0)) or 0)
+
         bytes_per_param_weight = 0.0
         bytes_per_param_grad = 0.0
         bytes_per_param_opt = 0.0
@@ -369,9 +373,32 @@ class MemoryEstimator:
                 linear_rank += coord * stride
             return linear_rank
 
+        # account for D MTP transformer layers, projections, and KV caches
+        mtp_weight_bytes_per_rank = 0.0
+        mtp_kv_bytes_per_rank = 0.0
+        if mtp_depth > 0:
+            projection_params_per_rank = (2.0 * float(tc.hidden_dim) ** 2 / float(max(1, tp)))
+            mtp_weight_bytes_per_rank = float(mtp_depth) * (float(weight_memory_layer_dense) + projection_params_per_rank * float(precision.parameters))
+
+            kv_heads_per_tp = math.ceil(float(getattr(tc, "kv_heads", tc.num_heads)) / float(max(1, tp)))
+            head_dim = getattr(tc, "head_dim", None)
+            if head_dim is None:
+                head_dim = tc.hidden_dim // tc.num_heads
+            # MTP KV = D*B*ceil(KV_heads/TP)*head_dim*context*kv_bytes*2
+            mtp_kv_bytes_per_rank = (
+                float(mtp_depth)
+                * float(batch_size)
+                * float(kv_heads_per_tp)
+                * float(head_dim)
+                * float(kv_cache_tokens or 0)
+                * float(precision.kv_cache)
+                * 2.0
+            )
+
         par_degree = max(1, tp * cp * ep)
         layout = None
-        if embedding_static_bytes or lm_head_static_bytes or const_mem_offset_bytes:
+        # add MTP static memory to every pipeline and tensor-parallel rank.
+        if mtp_depth > 0:
             layout = _build_rank_layout()
         if embedding_static_bytes or lm_head_static_bytes:
             last_stage = max(0, pp - 1)
@@ -389,6 +416,13 @@ class MemoryEstimator:
                     extra_static_bytes_per_device[hw_id] = (
                         extra_static_bytes_per_device.get(hw_id, 0.0) + const_mem_offset_bytes
                     )
+
+        if mtp_depth > 0:
+            mtp_bytes_per_rank = mtp_weight_bytes_per_rank + mtp_kv_bytes_per_rank
+            for stage_id in range(pp):
+                for tp_rank in range(par_degree):
+                    hw_id = _hw_id_for_rank(stage_id, tp_rank, layout)
+                    extra_static_bytes_per_device[hw_id] = (extra_static_bytes_per_device.get(hw_id, 0.0) + mtp_bytes_per_rank)
 
         kv_cache_bytes_per_layer = 0.0
         if gemm_shapes is None:
