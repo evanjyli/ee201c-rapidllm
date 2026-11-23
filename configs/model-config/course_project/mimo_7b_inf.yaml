@@ -36,5 +36,5 @@ inference_param:
 project_param:
   mtp:
     enabled: true     # false = normal decode
-    depth: 2          # D
-    accept_prob: 0.75 # p
+    depth: 3          # D
+    accept_prob: 0.8 # p
