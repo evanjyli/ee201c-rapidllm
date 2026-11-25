@@ -1,110 +1,133 @@
-# RAPID-LLM (course branch)
+# Speculative Decoding with Multi-Token Prediction
 
-RAPID-LLM estimates how long a large language model takes to run on given hardware, and how much
-GPU memory it needs. It does not run the model. It turns the model shape (layers, hidden size,
-heads, experts) into matrix multiplications and other operations, prices each one from the GPU's
-compute rate and memory bandwidth, adds communication time when several GPUs work together, and
-adds everything up.
+This repository implements and evaluates **Multi-Token Prediction (MTP) speculative decoding** (Course Project 4) plus an extended **dynamic MTP depth selection** case study on top of the RAPID-LLM analytical simulator (`course` branch).
+---
 
-This course branch runs on the analytical backend. This file covers setup, running a config and
-how RAPID-LLM prices a decode step. For the course projects, read
-[COURSE_README.md](COURSE_README.md): the helpers we added and where to start in the code.
+## 1. Setup & Dependencies
 
-## Setup (Python 3.12)
+### Prerequisites
+- Python **3.12+** (tested on Python 3.13)
+- Required Python packages from [`requirements.txt`](requirements.txt): `graphviz==0.21`, `numpy==2.3.3`, `pandas==2.3.1`, `pyyaml==6.0.2`, `matplotlib==3.10.7`
+- `zsh` (for [`run_mtp_experiment_grid.sh`](run_mtp_experiment_grid.sh))
 
-```bash
-python -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
-pip install -r requirements.txt pytest
-pytest -q                           # should pass
-```
+### Installation
 
-## Running one config
+From the workspace root:
 
 ```bash
-python run_perf.py --hardware_config configs/hardware-config/course_project/a100_80GB_1gpu.yaml \
-                   --model_config configs/model-config/course_project/Llama3.1-8B_inf.yaml
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
 ```
 
-Results go to `output/LLM/`: `LLM_inference_results.txt` repeats the summary, and
-`memory-summary/memory_capacity_comparison.txt` gives the prefill, decode and maximum peak memory
-per GPU. The lines that matter on screen:
+All commands below assume `.venv` is located at `./.venv` in the workspace root (or that `.venv` is activated).
 
-```
-[decode] sample step 0: seq_len=1025, time=0.0121s
-[decode] sample step 1023: seq_len=2048, time=0.0122s
-[prefill] time: 0.0661s, [decode] time: 12.4618s, [total] time: 12.5279s
-[kv-cache] prefill_store=0.1 GiB, decode_store=0.1 GiB, decode_fetch=192.0 GiB
-LLM time to first token: 0.08s
-Aggregate decode throughput tok/s (batch=1, replica_count=1): start=82.40, mid(token 512)=82.17, end=81.94
+---
+
+## 2. One Shot Reproduction
+
+```bash
+./.venv/bin/python reproduce.py
 ```
 
-- `sample step`: one decode step (one new token for every sequence) at that context length.
-- `prefill` processes the prompt once; `decode` generates all output tokens; time to first token
-  is prefill plus the first decode step.
-- `kv-cache`: key/value bytes written in prefill and decode and read in decode. `tok/s`: tokens
-  per second over the whole batch at the start, middle and end of decoding.
+`reproduce.py` runs in ~10 minutes in the following order:
+1. **Course Project 4 sweep** (`project4_eval.py`) and its plots (`plot_project4_results.py`).
+2. **Dynamic vs. fixed MTP experiment** across the 12 configs in [`configs/model-config/course_project/mtp_experiment/`](configs/model-config/course_project/mtp_experiment/) and its plots (`plot_project4_results.py`).
 
-## Configs
+### Results
+- **Course Project 4 sweep outputs:**
+  - `output/project4_results.csv` — comparison table across batch sizes `32`/`64`, output lengths `128`/`256`, and `baseline` vs. fixed `D=3` MTP (`p=0.8`, `p=0.6`).
+  - `output/project4_summary.txt` — sweep metadata summary.
+  - `output/project4_graphs/project4_summary.png` — summary plot (decode time per output token, speedup vs. baseline, peak memory, and peak-memory delta).
+  - `output/project4_graphs/project4_speedup.png` — standalone speedup plot across all 4 `(batch, p)` variants.
+- **Dynamic vs. fixed MTP case study outputs:**
+  - `output/mtp_experiment_grid/results.csv` — comparison table across baseline, scalar fixed (`p=0.60`, `p=0.80`), and profile-based fixed vs. dynamic MTP (`3%` and `10%` improvement thresholds).
+  - `output/mtp_experiment_grid/<config>.log` — per-config simulator stdout logs including `[mtp-dynamic]` and `[mtp-fixed]` selection output.
+  - `output/mtp_experiment_grid/graphs/mtp_experiment_summary.png` — experiment summary (decode time, speedup, peak memory, and selected depth vs. marginal improvement).
+  - `output/mtp_experiment_grid/graphs/mtp_experiment_speedup.png` — speedup bar chart across all 12 experiment configs.
 
-Put all your settings in the model config. The hardware configs are shared: do not edit them.
+---
 
-`configs/model-config/course_project/` holds the four project models, and
-`configs/hardware-config/course_project/` the GPUs used in the course.
+## 3. Running Each Step Manually
 
-| Model config | What it is |
-|---|---|
-| `course_project/qwen3_30b_a3b_inf.yaml` | Qwen3-30B-A3B, mixture of experts (Project 1) |
-| `course_project/gemma_3_4b_inf.yaml` | Gemma 3 4B text model with sliding window (Project 2) |
-| `course_project/Llama3.1-8B_inf.yaml` | Llama-3.1-8B, dense (Project 3) |
-| `course_project/mimo_7b_inf.yaml` | MiMo-7B base model, dense (Project 4) |
-| `Llama3.1-70B_inf.yaml`, `Llama3.1-405B_inf.yaml` | larger dense Llama models |
-| `DeepSeekV3_inf.yaml`, `GLM4.7_358B_inf.yaml` | large mixture-of-experts models |
-| `minicpm3_4b_inf.yaml` | a small dense model with MLA attention |
+### Step 1: Run the Course Project 4 Sweep
 
-| Hardware config | What it is |
-|---|---|
-| `course_project/a100_80GB_1gpu.yaml` | one A100 80 GB (all project evaluations) |
-| `course_project/a100_80GB.yaml` | two A100 80 GB, tensor parallel (tp: 2) |
-| `course_project/H100_SXM5_80GB.yaml` | one H100 SXM5 80 GB |
-| `waferscale_20v100_80hbm.yaml` | 20 V100-class GPUs in one node, tensor parallel |
+```bash
+./.venv/bin/python project4_eval.py
+```
 
-The Gemma file is refused until Project 2 is done; delete its `window:` block to run it as a dense
-model. Units: in the YAML files `GB` means 2^30 bytes (as a bandwidth, 2^30 bytes per second);
-latencies are in seconds.
+This sweeps [`configs/model-config/course_project/mimo_7b_inf.yaml`](configs/model-config/course_project/mimo_7b_inf.yaml) on [`configs/hardware-config/course_project/a100_80GB_1gpu.yaml`](configs/hardware-config/course_project/a100_80GB_1gpu.yaml) across `batch` in `{32, 64}` and `output` in `{128, 256}` (`prompt = 2048`), comparing `baseline` (no `project_param` MTP block) against fixed `D = 3` MTP with `p = 0.8` and `p = 0.6`. It generates:
+- `output/project4_results.csv`
+- `output/project4_summary.txt`
 
-## Changing the inputs
+Plot the course sweep:
 
-In the model YAML, under `model_param`: `global_batch_size` is the number of sequences served
-together (B), `decode_len` the decode (output) tokens per sequence, and `seq_len` the prefill plus
-decode tokens; to change only the output length, change both by the same amount. Under
-`inference_param`, `sample_every: -1` (the default) prices only the first and last decode step;
-`sample_every: N` also prices every Nth step.
+```bash
+./.venv/bin/python plot_project4_results.py \
+  --csv output/project4_results.csv \
+  --output-dir output/project4_graphs
+```
 
-Your own inputs (link bandwidth and latency, window size, block size, number of guesses, and so
-on) go in a `project_param:` block in the model YAML; see H1 in [COURSE_README.md](COURSE_README.md).
+This generates:
+- `output/project4_graphs/project4_summary.png`
+- `output/project4_graphs/project4_speedup.png`
 
-## How a decode step is priced
+### Step 2: Run the Dynamic vs. Fixed MTP Experiment Grid
 
-1. `TimeCalculationLLMInference.calc_total_inference_time` (inference_timing.py) runs prefill
-   and peak memory in `calc_time`, then decode in `calc_decode_time`, which hands over to
-   `DecodeGraph.build_decode_graph` (simulate_inference_graph.py).
-2. `build_decode_graph` picks the sampled steps (`_generate_sample_points`; by default only the
-   first and last step), computes the GEMM shapes for the current context length
-   (`llm_util.process_decode_gemm_shapes`, which calls `autoregressive_decoder_gemm`) and calls
-   `_execute_decode_step`.
-3. `_execute_decode_step` makes a fresh timing object and calls `prepare_decode_graphs`
-   (inference_timing.py).
-4. `prepare_decode_graphs` calls `_build_decode_transformer_results` for a dense layer and, for
-   MoE models, an MoE layer. Each call returns a table of operations (`qkv_proj`, `attention`,
-   `ffn1`, ...) and a `node_breakdown` holding the per-layer time `transformer_time_f` and the
-   output-head time `linear_softmax_f`.
-5. `_prepare_execution_graphs` (train_timing.py) turns these into a graph of layers
-   (simulate_train_graph.py), and `LLMExecutionDispatcher.run` (llm_execution.py) returns the
-   step time.
-6. `_integrate_decode_samples` joins the sampled steps with straight lines (trapezoid rule) to
-   get the total decode time.
+```bash
+./run_mtp_experiment_grid.sh
+```
 
-Peak memory: `calc_time` calls `MemoryEstimator.build_memory_data` (memory_estimation.py) for
-weights, KV cache and activations, then `simulate_peak`, which replays the layer graph
-(simulate_train_graph.py). Going over the GPU's memory prints a warning; it does not stop the run.
+This runs the 12 MiMo-7B configs in [`configs/model-config/course_project/mtp_experiment/`](configs/model-config/course_project/mtp_experiment/) against [`configs/hardware-config/course_project/a100_80GB_1gpu.yaml`](configs/hardware-config/course_project/a100_80GB_1gpu.yaml) (`batch = 32`, `prompt = 2048`, `output = 128`). Note that `mimo_7b_inf.yaml` is only included if added to the script. It generates:
+- `output/mtp_experiment_grid/results.csv`
+- `output/mtp_experiment_grid/<config>.log`
+
+Plot the experiment grid:
+
+```bash
+./.venv/bin/python plot_project4_results.py \
+  --csv output/mtp_experiment_grid/results.csv \
+  --output-dir output/mtp_experiment_grid/graphs
+```
+
+This generates:
+- `output/mtp_experiment_grid/graphs/mtp_experiment_summary.png`
+- `output/mtp_experiment_grid/graphs/mtp_experiment_speedup.png`
+
+---
+
+## 4. Reference Results
+
+### Course Project 4 Sweep (`output/project4_results.csv`)
+
+| Batch | Output | Config | Decode Time (s) | ms / Output Token | Speedup | Peak Memory (GiB) | Memory Delta (GiB) |
+|---:|---:|---|---:|---:|---:|---:|---:|
+| 32 | 128 | `baseline` | 2.457 | 19.20 | 1.00x | 41.71 | — |
+| 32 | 128 | `mtp_d3_p0.8` | 1.109 | 8.66 | 2.22x | 43.64 | +1.93 |
+| 32 | 128 | `mtp_d3_p0.6` | 1.504 | 11.75 | 1.63x | 43.64 | +1.93 |
+| 32 | 256 | `baseline` | 4.952 | 19.34 | 1.00x | 41.71 | — |
+| 32 | 256 | `mtp_d3_p0.8` | 2.218 | 8.66 | 2.23x | 43.64 | +1.93 |
+| 32 | 256 | `mtp_d3_p0.6` | 3.008 | 11.75 | 1.65x | 43.64 | +1.93 |
+| 64 | 128 | `baseline` | 3.358 | 26.23 | 1.00x | 69.23 | — |
+| 64 | 128 | `mtp_d3_p0.8` | 1.770 | 13.83 | 1.90x | 71.91 | +2.68 |
+| 64 | 128 | `mtp_d3_p0.6` | 2.401 | 18.76 | 1.40x | 71.91 | +2.68 |
+| 64 | 256 | `baseline` | 6.793 | 26.54 | 1.00x | 69.23 | — |
+| 64 | 256 | `mtp_d3_p0.8` | 3.540 | 13.83 | 1.92x | 71.91 | +2.68 |
+| 64 | 256 | `mtp_d3_p0.6` | 4.803 | 18.76 | 1.41x | 71.91 | +2.68 |
+
+### Dynamic vs. Fixed MTP Case Study (`output/mtp_experiment_grid/results.csv`, Batch = 32, Prompt = 2048, Output = 128)
+
+| Config | Selected Depth | Decode Time (s) | Speedup | Accepted Tok/Round | Marginal Gain | Peak Memory (GiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| `mimo_baseline` | — | 2.457 | 1.00x | — | — | 41.71 |
+| `mimo_fixed_p060` | 4 | 1.600 | 1.54x | 2.3056 | — | 44.28 |
+| `mimo_fixed_p080` | 4 | 1.097 | 2.24x | 3.3616 | — | 44.28 |
+| `mimo_fixed_high_profile` | 4 | 1.052 | 2.34x | 3.5061 | — | 44.28 |
+| `mimo_dynamic_high_profile` ($\epsilon=3\%$) | 3 | 0.925 | 2.66x | 3.5403 | +10.85% | 43.64 |
+| `mimo_dynamic_high_profile_t10` ($\epsilon=10\%$) | 3 | 0.925 | 2.66x | 3.5403 | +10.85% | 43.64 |
+| `mimo_fixed_medium_profile` | 4 | 1.252 | 1.96x | 2.9463 | — | 44.28 |
+| `mimo_dynamic_medium_profile_t3` ($\epsilon=3\%$) | 3 | 1.062 | 2.31x | 3.0813 | +5.10% | 43.64 |
+| `mimo_dynamic_medium_profile_t10` ($\epsilon=10\%$) | 2 | 1.116 | 2.20x | 2.5750 | +25.22% | 43.64 |
+| `mimo_fixed_declining_profile` | 4 | 1.618 | 1.52x | 2.2800 | — | 44.28 |
+| `mimo_dynamic_declining_profile` ($\epsilon=3\%$) | 2 | 1.261 | 1.95x | 2.2800 | +17.03% | 43.64 |
+| `mimo_dynamic_declining_profile_t10` ($\epsilon=10\%$) | 2 | 1.261 | 1.95x | 2.2800 | +17.03% | 43.64 |
