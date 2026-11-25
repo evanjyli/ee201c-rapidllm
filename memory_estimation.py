@@ -377,6 +377,7 @@ class MemoryEstimator:
         mtp_weight_bytes_per_rank = 0.0
         mtp_kv_bytes_per_rank = 0.0
         if mtp_depth > 0:
+            # projection_params_per_rank = 2H^2 / TP
             projection_params_per_rank = (2.0 * float(tc.hidden_dim) ** 2 / float(max(1, tp)))
             mtp_weight_bytes_per_rank = float(mtp_depth) * (float(weight_memory_layer_dense) + projection_params_per_rank * float(precision.parameters))
 
@@ -422,7 +423,9 @@ class MemoryEstimator:
             for stage_id in range(pp):
                 for tp_rank in range(par_degree):
                     hw_id = _hw_id_for_rank(stage_id, tp_rank, layout)
-                    extra_static_bytes_per_device[hw_id] = (extra_static_bytes_per_device.get(hw_id, 0.0) + mtp_bytes_per_rank)
+                    extra_static_bytes_per_device[hw_id] = (
+                        extra_static_bytes_per_device.get(hw_id, 0.0) + mtp_bytes_per_rank
+                    )
 
         kv_cache_bytes_per_layer = 0.0
         if gemm_shapes is None:

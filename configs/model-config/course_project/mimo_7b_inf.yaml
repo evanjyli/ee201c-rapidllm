@@ -6,6 +6,7 @@
 project_param:
   mtp_depth: 3 # speculative draft steps
   mtp_acceptance_prob: 0.8 # probability each MTP guess is accepted
+  mtp_dynamic_depth: false
 
 model_param:
   mode: "LLM"                         # LLM, or GEMM for a single matrix multiply

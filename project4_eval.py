@@ -14,12 +14,19 @@ from pathlib import Path
 import yaml
 
 
-# Project 4 formula: E[tokens/round] = sum(p**i for i=0..D).
+# E[tokens/round] = sum(p**i for i=0..D).
 def expected_tokens(depth, acceptance_prob):
+    if isinstance(acceptance_prob, (list, tuple)):
+        profile = [min(1.0, max(0.0, float(p))) for p in acceptance_prob][:depth]
+        cumulative = 1.0
+        expected = 1.0
+        for probability in profile:
+            cumulative *= probability
+            expected += cumulative
+        return float(expected)
+
     p = min(1.0, max(0.0, float(acceptance_prob)))
-    if p == 1.0:
-        return float(depth + 1)
-    return float(sum(p ** i for i in range(depth + 1)))
+    return float(depth + 1 if p >= 1.0 else sum(p ** i for i in range(depth + 1)))
 
 
 def parse_float(text, pattern):
@@ -27,8 +34,9 @@ def parse_float(text, pattern):
     return float(match.group(1)) if match else None
 
 
-# Project 4: create each temporary baseline or MTP model configuration.
-def run_case(repo, hardware, base_model, batch, prompt, output, mtp_depth, p):
+# create each temporary baseline or MTP model configuration.
+def run_case(repo, hardware, base_model, batch, prompt, output, mtp_depth, p,
+             acceptance_profile=None, dynamic_depth=False, improvement_threshold=0.03):
     data = yaml.safe_load(base_model.read_text())
     data["model_param"]["global_batch_size"] = batch
     data["model_param"]["seq_len"] = prompt + output
@@ -42,7 +50,12 @@ def run_case(repo, hardware, base_model, batch, prompt, output, mtp_depth, p):
             "mtp_depth": mtp_depth,
             "mtp_acceptance_prob": p,
         }
-        label = f"mtp_d{mtp_depth}_p{p:g}"
+        if acceptance_profile is not None:
+            data["project_param"]["mtp_acceptance_probs"] = acceptance_profile
+        if dynamic_depth:
+            data["project_param"]["mtp_dynamic_depth"] = True
+            data["project_param"]["mtp_improvement_threshold"] = improvement_threshold
+        label = f"mtp_dynamic_d{mtp_depth}_t{improvement_threshold:g}" if dynamic_depth else f"mtp_d{mtp_depth}_p{p:g}"
 
     with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as handle:
         yaml.safe_dump(data, handle, sort_keys=False)
@@ -105,9 +118,7 @@ def main():
                     if baseline["decode_time_s"] and mtp["decode_time_s"] else None
                 )
                 mtp["expected_tokens_per_round"] = expected_tokens(3, p)
-                # rounds = ceil(output_tokens / E[tokens/round])
                 mtp["speculative_rounds"] = math.ceil(output / mtp["expected_tokens_per_round"])
-                # memory_delta = MTP_peak_memory - baseline_peak_memory
                 mtp["memory_delta_gib"] = (
                     mtp["peak_memory_gib"] - baseline["peak_memory_gib"]
                     if mtp["peak_memory_gib"] is not None and baseline["peak_memory_gib"] is not None else None

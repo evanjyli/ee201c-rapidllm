@@ -29,15 +29,59 @@ from dataclasses import dataclass
 from simulate_train_graph import Graph
 import llm_util
 
-# calculate the average accepted tokens for one speculative round
-def mtp_expected_tokens(mtp_depth: int, acceptance_prob: float) -> float:
+def mtp_expected_tokens(mtp_depth: int, acceptance_prob) -> float:
     depth = max(0, int(mtp_depth))
+    if isinstance(acceptance_prob, (list, tuple)):
+        profile = [min(1.0, max(0.0, float(p))) for p in acceptance_prob]
+        if len(profile) < depth:
+            profile.extend([0.0] * (depth - len(profile)))
+        cumulative = 1.0
+        expected = 1.0
+        for probability in profile[:depth]:
+            cumulative *= probability
+            expected += cumulative
+        return float(expected)
+
     p = min(1.0, max(0.0, float(acceptance_prob)))
-    if p >= 1.0:
-        return float(depth + 1)
-    if p == 1.0:
-        return float(depth + 1)
-    return float(sum(p ** i for i in range(depth + 1)))
+    return float(depth + 1 if p >= 1.0 else sum(p ** i for i in range(depth + 1)))
+
+def mtp_select_dynamic_depth(
+    max_depth: int,
+    acceptance_profile,
+    mtp_module_time: float,
+    verifier_times,
+    improvement_threshold: float = 0.03,
+) -> tuple:
+    max_depth = max(0, int(max_depth))
+    epsilon = min(1.0, max(0.0, float(improvement_threshold)))
+
+    if isinstance(verifier_times, (list, tuple)):
+        verifier_by_depth = [float(v) for v in verifier_times]
+    else:
+        verifier_by_depth = [float(verifier_times)] * (max_depth + 1)
+
+    selected_depth = 0
+    marginal_improvement = 0.0
+    baseline_verifier = verifier_by_depth[0] if verifier_by_depth else 0.0
+    baseline_round_time = max(baseline_verifier, 1e-12)
+    previous_throughput = 1.0 / baseline_round_time
+    selected_throughput = previous_throughput
+    for depth in range(1, max_depth + 1):
+        verifier_time = verifier_by_depth[depth] if depth < len(verifier_by_depth) else baseline_verifier
+        round_time = float(depth) * float(mtp_module_time) + verifier_time
+        throughput = mtp_expected_tokens(depth, acceptance_profile) / max(round_time, 1e-12)
+        improvement = (throughput / previous_throughput) - 1.0
+
+        if throughput >= previous_throughput * (1.0 + epsilon):
+            selected_depth = depth
+            selected_throughput = throughput
+            marginal_improvement = improvement
+            previous_throughput = throughput
+            continue
+
+        break
+
+    return selected_depth, selected_throughput, marginal_improvement
 
 from train_timing import LLMExecutionDispatcher
 
@@ -181,7 +225,18 @@ class DecodeGraph(Graph):
         mtp_params = self._mtp_params()
         mtp_depth = int(mtp_params.get("mtp_depth", mtp_params.get("D", 0)) or 0)
         if mtp_depth > 0:
-            return self._build_speculative_decode_graph(mtp_depth, float(mtp_params.get("mtp_acceptance_prob", mtp_params.get("acceptance_prob", mtp_params.get("p", 0.8))) or 0.8))
+            acceptance_profile = mtp_params.get(
+                "mtp_acceptance_probs",
+                mtp_params.get("mtp_acceptance_profile"),
+            )
+            if not isinstance(acceptance_profile, (list, tuple)):
+                scalar_probability = float(
+                    mtp_params.get("mtp_acceptance_prob", mtp_params.get("acceptance_prob", mtp_params.get("p", 0.8)))
+                    or 0.8
+                )
+                acceptance_profile = [scalar_probability] * mtp_depth
+
+            return self._build_speculative_decode_graph(mtp_depth, acceptance_profile)
 
         # Determine decode steps we actually simulate
         sample_points = self._generate_sample_points()
@@ -229,15 +284,11 @@ class DecodeGraph(Graph):
         return total_decode_time, total_decode_energy, decode_samples
 
     # model D draft passes plus one D+1-position verification pass
-    def _build_speculative_decode_graph(self, mtp_depth: int, acceptance_prob: float):
+    def _build_speculative_decode_graph(self, mtp_depth: int, acceptance_prob):
         draft_steps = max(1, int(mtp_depth))
         verifier_query_tokens = draft_steps + 1
         first_seq_len = self.config.seq_len + 1
 
-        draft_time = 0.0
-        draft_energy = 0.0
-
-        # one MTP module is one transformer layer plus a 2H -> H projection
         temp_time_calc = self.time_calc_cls(
             hw_config=self.hw_config,
             model_config=self.model_config,
@@ -270,18 +321,15 @@ class DecodeGraph(Graph):
             "mtp_projection",
         )
         projection_time = float(projection_result[0])
-        projection_hbm_bytes = (float(projection_result[3][3]) if projection_result[3] else 0.0)
+        projection_hbm_bytes = float(projection_result[3][3]) if projection_result[3] else 0.0
         mtp_module_time = (
             float(draft_node_breakdown["transformer_time_f"])
             + projection_time
             + float(draft_node_breakdown["linear_softmax_f"])
         )
-        # T_draft = D*T_module; T_round = T_draft + T_verifier
         draft_time = float(draft_steps) * mtp_module_time
 
-        # projection FLOPs = 2 * batch * (2H) * H
         projection_flops = float(2 * self.config.batch_size * (2 * self.config.hidden_dim) * self.config.hidden_dim)
-        
         mtp_module_energy = self._calculate_mtp_draft_module_energy(
             temp_time_calc=temp_time_calc,
             draft_transformer_timings=draft_transformer_timings,
@@ -290,27 +338,74 @@ class DecodeGraph(Graph):
         )
         draft_energy = float(draft_steps) * mtp_module_energy
 
-        verifier_shapes = llm_util.process_decode_gemm_shapes(
-            self,
-            batch_size=self.config.batch_size,
-            current_seq_len=first_seq_len,
-            d_model=self.config.hidden_dim,
-            num_heads=self.config.num_heads,
-            kv_heads=self.config.kv_heads,
-            intermediate_size=self.moe_intermediate_size if self.use_moe else self.config.intermediate_size,
-            vocab_size=self.config.vocab_size,
-            model_type=self.model_config.model_config.model_type,
-            query_tokens=verifier_query_tokens,
-        )
-        verifier_time, verifier_energy = self._execute_decode_step(
-            step_id=0,
-            total_seq_len=first_seq_len,
-            gemm_shapes=verifier_shapes,
-            query_tokens=verifier_query_tokens,
-        )
+        dynamic_depth_enabled = bool(self._mtp_params().get("mtp_dynamic_depth", False))
+        if dynamic_depth_enabled:
+            verifier_times = []
+            verifier_energies = []
+            for candidate_depth in range(0, draft_steps + 1):
+                candidate_verifier_shapes = llm_util.process_decode_gemm_shapes(
+                    self,
+                    batch_size=self.config.batch_size,
+                    current_seq_len=first_seq_len,
+                    d_model=self.config.hidden_dim,
+                    num_heads=self.config.num_heads,
+                    kv_heads=self.config.kv_heads,
+                    intermediate_size=self.moe_intermediate_size if self.use_moe else self.config.intermediate_size,
+                    vocab_size=self.config.vocab_size,
+                    model_type=self.model_config.model_config.model_type,
+                    query_tokens=candidate_depth + 1,
+                )
+                candidate_time, candidate_energy = self._execute_decode_step(
+                    step_id=0,
+                    total_seq_len=first_seq_len,
+                    gemm_shapes=candidate_verifier_shapes,
+                    query_tokens=candidate_depth + 1,
+                )
+                verifier_times.append(candidate_time)
+                verifier_energies.append(candidate_energy)
+
+            draft_steps, dynamic_throughput, marginal_improvement = mtp_select_dynamic_depth(
+                max_depth=draft_steps,
+                acceptance_profile=acceptance_prob,
+                mtp_module_time=mtp_module_time,
+                verifier_times=verifier_times,
+                improvement_threshold=float(self._mtp_params().get("mtp_improvement_threshold", 0.03) or 0.03),
+            )
+            verifier_time = verifier_times[draft_steps]
+            verifier_energy = verifier_energies[draft_steps]
+            draft_time = float(draft_steps) * mtp_module_time
+            draft_energy = float(draft_steps) * mtp_module_energy
+            print(
+                f"[mtp-dynamic] selected_depth={draft_steps} "
+                f"marginal_improvement={marginal_improvement:.6f} "
+                f"decode_throughput={float(dynamic_throughput):.6f} "
+                f"accepted_tokens_per_round={mtp_expected_tokens(draft_steps, acceptance_prob):.6f}"
+            )
+        else:
+            verifier_shapes = llm_util.process_decode_gemm_shapes(
+                self,
+                batch_size=self.config.batch_size,
+                current_seq_len=first_seq_len,
+                d_model=self.config.hidden_dim,
+                num_heads=self.config.num_heads,
+                kv_heads=self.config.kv_heads,
+                intermediate_size=self.moe_intermediate_size if self.use_moe else self.config.intermediate_size,
+                vocab_size=self.config.vocab_size,
+                model_type=self.model_config.model_config.model_type,
+                query_tokens=draft_steps + 1,
+            )
+            verifier_time, verifier_energy = self._execute_decode_step(
+                step_id=0,
+                total_seq_len=first_seq_len,
+                gemm_shapes=verifier_shapes,
+                query_tokens=draft_steps + 1,
+            )
+            print(
+                f"[mtp-fixed] selected_depth={draft_steps} "
+                f"accepted_tokens_per_round={mtp_expected_tokens(draft_steps, acceptance_prob):.6f}"
+            )
 
         expected_tokens = max(mtp_expected_tokens(draft_steps, acceptance_prob), 1.0)
-
         round_time = draft_time + verifier_time
         per_output_time = round_time / expected_tokens
         per_output_energy = (draft_energy + verifier_energy) / expected_tokens
