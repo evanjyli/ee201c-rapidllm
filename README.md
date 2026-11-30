@@ -1,12 +1,12 @@
 # Speculative Decoding with Multi-Token Prediction
 
-This repository implements and evaluates **Multi-Token Prediction (MTP) speculative decoding** (Course Project 4) plus an extended **dynamic MTP depth selection** case study on top of the RAPID-LLM analytical simulator (`course` branch).
+This repository implements and evaluates Multi-Token Prediction speculative decoding plus an extended **dynamic MTP depth selection**.
 ---
 
 ## 1. Setup & Dependencies
 
 ### Prerequisites
-- Python **3.12+** (tested on Python 3.13)
+- Python 3.12+
 - Required Python packages from [`requirements.txt`](requirements.txt): `graphviz==0.21`, `numpy==2.3.3`, `pandas==2.3.1`, `pyyaml==6.0.2`, `matplotlib==3.10.7`
 - `zsh` (for [`run_mtp_experiment_grid.sh`](run_mtp_experiment_grid.sh))
 
@@ -31,16 +31,16 @@ All commands below assume `.venv` is located at `./.venv` in the workspace root 
 ```
 
 `reproduce.py` runs in ~10 minutes in the following order:
-1. **Course Project 4 sweep** (`project4_eval.py`) and its plots (`plot_project4_results.py`).
-2. **Dynamic vs. fixed MTP experiment** across the 12 configs in [`configs/model-config/course_project/mtp_experiment/`](configs/model-config/course_project/mtp_experiment/) and its plots (`plot_project4_results.py`).
+1. Course Project 4 sweep (`project4_eval.py`) and its plots (`plot_project4_results.py`).
+2. Dynamic vs. fixed MTP experiment across the 12 configs in [`configs/model-config/course_project/mtp_experiment/`](configs/model-config/course_project/mtp_experiment/) and its plots (`plot_project4_results.py`).
 
 ### Results
-- **Course Project 4 sweep outputs:**
+- Course Project 4 sweep outputs:
   - `output/project4_results.csv` — comparison table across batch sizes `32`/`64`, output lengths `128`/`256`, and `baseline` vs. fixed `D=3` MTP (`p=0.8`, `p=0.6`).
   - `output/project4_summary.txt` — sweep metadata summary.
   - `output/project4_graphs/project4_summary.png` — summary plot (decode time per output token, speedup vs. baseline, peak memory, and peak-memory delta).
   - `output/project4_graphs/project4_speedup.png` — standalone speedup plot across all 4 `(batch, p)` variants.
-- **Dynamic vs. fixed MTP case study outputs:**
+- Dynamic vs. fixed MTP case study outputs:
   - `output/mtp_experiment_grid/results.csv` — comparison table across baseline, scalar fixed (`p=0.60`, `p=0.80`), and profile-based fixed vs. dynamic MTP (`3%` and `10%` improvement thresholds).
   - `output/mtp_experiment_grid/<config>.log` — per-config simulator stdout logs including `[mtp-dynamic]` and `[mtp-fixed]` selection output.
   - `output/mtp_experiment_grid/graphs/mtp_experiment_summary.png` — experiment summary (decode time, speedup, peak memory, and selected depth vs. marginal improvement).
